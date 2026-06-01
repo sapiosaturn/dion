@@ -6,6 +6,7 @@ venv/
 wandb/ 
 output/ 
 .venv/
+.nac/
 submit.ipynb
 aztool/
 dion.egg-info/

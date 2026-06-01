@@ -7,3 +7,4 @@ from .muon_reference import Muon as MuonReference
 from .dion2 import Dion2
 from .normuon import NorMuon
 from .aurora import Aurora
+from .mixed_orthogonal import MixedOrthogonal
