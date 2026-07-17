@@ -39,6 +39,64 @@ def _run_steps(optimizer_cls, params, opt_kwargs, n_steps=3):
 
 
 # ---------------------------------------------------------------------------
+# Muon megabatch cap (constructor and task partitioning are CPU-testable)
+# ---------------------------------------------------------------------------
+
+
+class TestMuonMegabatchCap:
+    @pytest.mark.parametrize("value", [True, False, 0, -1, 1.5, "2"])
+    def test_validation_rejects_non_positive_or_non_integer_values(self, value):
+        from dion import Muon
+
+        params = [torch.nn.Parameter(torch.randn(4, 4))]
+        with pytest.raises(ValueError, match="positive non-bool integer or None"):
+            Muon(params, max_megabatch_params=value)
+
+    @pytest.mark.parametrize("value", [None, 1, 8])
+    def test_validation_accepts_none_and_positive_integers(self, value):
+        from dion import Muon
+
+        params = [torch.nn.Parameter(torch.randn(4, 4))]
+        opt = Muon(params, max_megabatch_params=value)
+        assert opt.max_megabatch_params == value
+
+    @pytest.mark.parametrize(
+        ("cap", "expected_chunk_sizes"),
+        [(None, [5]), (8, [5]), (2, [2, 2, 1])],
+    )
+    def test_same_shape_groups_are_sliced_without_omissions(
+        self, monkeypatch, cap, expected_chunk_sizes
+    ):
+        import importlib
+
+        from dion import Muon
+
+        muon_module = importlib.import_module("dion.muon")
+        params = [torch.nn.Parameter(torch.randn(4, 4)) for _ in range(5)]
+        for p in params:
+            p.grad = torch.randn_like(p)
+
+        captured = []
+
+        def capture_megabatch(**kwargs):
+            captured.append(kwargs["X"])
+            if False:
+                yield
+
+        monkeypatch.setattr(
+            muon_module, "muon_update_megabatch_async", capture_megabatch
+        )
+        opt = Muon(params, max_megabatch_params=cap)
+        list(opt._create_ortho_tasks(opt.param_groups))
+
+        assert [len(chunk) for chunk in captured] == expected_chunk_sizes
+        captured_ids = [id(p) for chunk in captured for p in chunk]
+        assert captured_ids == [id(p) for p in params]
+        assert len(captured_ids) == len(set(captured_ids))
+        assert all("momentum" in opt.state[p] for p in params)
+
+
+# ---------------------------------------------------------------------------
 # Muon
 # ---------------------------------------------------------------------------
 
@@ -85,6 +143,87 @@ class TestMuon:
         from dion import Muon
         params = _make_params([(64, 128)] * 5)
         _run_steps(Muon, params, dict(lr=0.01))
+
+    def test_megabatch_cap_multi_step_parameter_and_state_parity(self):
+        from dion import Muon
+
+        torch.manual_seed(42)
+        initial = [torch.randn(3, 16, 16, device=DEVICE) for _ in range(5)]
+        uncapped_params = [torch.nn.Parameter(value.clone()) for value in initial]
+        capped_params = [torch.nn.Parameter(value.clone()) for value in initial]
+        common_kwargs = dict(
+            lr=0.01,
+            weight_decay=0.1,
+            nesterov=True,
+            adjust_lr="rms_norm",
+            use_polar_express=False,
+        )
+        uncapped = Muon(uncapped_params, **common_kwargs)
+        capped = Muon(capped_params, max_megabatch_params=2, **common_kwargs)
+
+        for step in range(2):
+            torch.manual_seed(100 + step)
+            gradients = [torch.randn_like(p) for p in uncapped_params]
+            for uncapped_param, capped_param, grad in zip(
+                uncapped_params, capped_params, gradients
+            ):
+                uncapped_param.grad = grad.clone()
+                capped_param.grad = grad.clone()
+            uncapped.step()
+            capped.step()
+
+        for uncapped_param, capped_param in zip(uncapped_params, capped_params):
+            # Batched GEMMs may select a different kernel at a chunk boundary;
+            # equations and per-matrix reductions are unchanged, while BF16
+            # roundoff can produce small parameter differences.
+            torch.testing.assert_close(
+                uncapped_param, capped_param, rtol=1e-4, atol=3e-4
+            )
+            torch.testing.assert_close(
+                uncapped.state[uncapped_param]["momentum"],
+                capped.state[capped_param]["momentum"],
+                rtol=0,
+                atol=0,
+            )
+
+        uncapped_state = uncapped.state_dict()
+        capped_state = capped.state_dict()
+        assert uncapped_state["param_groups"] == capped_state["param_groups"]
+        assert uncapped_state["state"].keys() == capped_state["state"].keys()
+        for param_id in uncapped_state["state"]:
+            assert (
+                uncapped_state["state"][param_id].keys()
+                == capped_state["state"][param_id].keys()
+            )
+            for state_name in uncapped_state["state"][param_id]:
+                torch.testing.assert_close(
+                    uncapped_state["state"][param_id][state_name],
+                    capped_state["state"][param_id][state_name],
+                    rtol=0,
+                    atol=0,
+                )
+        assert all(
+            "max_megabatch_params" not in group
+            for group in capped_state["param_groups"]
+        )
+
+        reloaded = Muon(
+            [torch.nn.Parameter(value.clone()) for value in initial],
+            max_megabatch_params=2,
+            **common_kwargs,
+        )
+        reloaded.load_state_dict(uncapped_state)
+        assert reloaded.max_megabatch_params == 2
+        assert reloaded.state_dict()["param_groups"] == uncapped_state["param_groups"]
+        for param, saved_state in zip(
+            reloaded.param_groups[0]["params"], uncapped_state["state"].values()
+        ):
+            torch.testing.assert_close(
+                reloaded.state[param]["momentum"],
+                saved_state["momentum"],
+                rtol=0,
+                atol=0,
+            )
 
     def test_mixed_shapes(self):
         """Different shapes go to different shape groups."""

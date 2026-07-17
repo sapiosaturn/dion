@@ -46,6 +46,9 @@ class Muon(DistributedOrthoBase):
         use_gram_newton_schulz: Whether to use Gram Newton-Schulz for orthogonalization.
         newton_schulz_func: Use a custom Newton-Schulz function for orthogonalization.
             Signature is ``func(input: Tensor, epsilon: float) -> Tensor``.
+        max_megabatch_params: Maximum number of same-shape parameters processed in
+            one Muon megabatch. ``None`` preserves the unbounded default. This cap is
+            applied before optimizer state and orthogonalization inputs are materialized.
 
     Muon optimizer algorithm by Keller Jordan: https://kellerjordan.github.io/posts/muon/
     FSDP2 Muon uses all-to-all communications: https://www.essential.ai/blog/infra
@@ -67,6 +70,7 @@ class Muon(DistributedOrthoBase):
         use_triton: bool = False,
         use_polar_express: bool = True,
         newton_schulz_func: Optional[Callable] = None,
+        max_megabatch_params: Optional[int] = None,
     ):
         if lr < 0.0:
             raise ValueError(f"Invalid learning rate: {lr}")
@@ -79,6 +83,17 @@ class Muon(DistributedOrthoBase):
                 f"Invalid adjust_lr value: {adjust_lr}. Must be 'spectral_norm', 'rms_norm', 'keller_muon', or None."
             )
 
+        if max_megabatch_params is not None and (
+            isinstance(max_megabatch_params, bool)
+            or not isinstance(max_megabatch_params, int)
+            or max_megabatch_params <= 0
+        ):
+            raise ValueError(
+                "max_megabatch_params must be a positive non-bool integer or None, "
+                f"got {max_megabatch_params!r}"
+            )
+
+        self.max_megabatch_params = max_megabatch_params
         defaults = dict(
             lr=lr,
             mu=mu,
@@ -105,8 +120,8 @@ class Muon(DistributedOrthoBase):
         self, param_groups: List[dict]
     ) -> Generator["AsyncTask", None, None]:
         """
-        Mega-batched Muon task creation: groups ALL same-shape parameters
-        into a single task to minimize communication rounds and kernel launches.
+        Mega-batched Muon task creation: groups same-shape parameters and
+        deterministically slices each group when ``max_megabatch_params`` is set.
         """
         for group in param_groups:
             assert group["algorithm"] == "muon"
@@ -142,25 +157,30 @@ class Muon(DistributedOrthoBase):
                     key = (p.shape, None, None, p.dtype)
                 shape_groups[key].append(p)
 
-            for params in shape_groups.values():
-                gradients = [p.grad for p in params]
-                states = [self._get_or_initialize_state(p, "muon") for p in params]
-                momentums = [s["momentum"] for s in states]
+            for same_shape_params in shape_groups.values():
+                chunk_size = self.max_megabatch_params or len(same_shape_params)
+                for start in range(0, len(same_shape_params), chunk_size):
+                    # Slice before state/momentum/U materialization so the cap
+                    # bounds every large per-task optimizer temporary.
+                    params = same_shape_params[start : start + chunk_size]
+                    gradients = [p.grad for p in params]
+                    states = [self._get_or_initialize_state(p, "muon") for p in params]
+                    momentums = [s["momentum"] for s in states]
 
-                shard_info = self._get_shard_info(params[0], group)
+                    shard_info = self._get_shard_info(params[0], group)
 
-                yield AsyncTask(
-                    muon_update_megabatch_async(
-                        X=params,
-                        G=gradients,
-                        M=momentums,
-                        shard_dim=shard_info.sharded_tensor_dim,
-                        device_rank=shard_info.device_rank,
-                        world_size=shard_info.world_size,
-                        process_group=shard_info.process_group,
-                        **common_args,
+                    yield AsyncTask(
+                        muon_update_megabatch_async(
+                            X=params,
+                            G=gradients,
+                            M=momentums,
+                            shard_dim=shard_info.sharded_tensor_dim,
+                            device_rank=shard_info.device_rank,
+                            world_size=shard_info.world_size,
+                            process_group=shard_info.process_group,
+                            **common_args,
+                        )
                     )
-                )
 
 
 def muon_update_megabatch_async(
@@ -182,8 +202,8 @@ def muon_update_megabatch_async(
     cautious_wd: bool = False,
 ) -> Generator[None, None, None]:
     """
-    Mega-batched Muon update: processes ALL same-shape parameters in one
-    communication round instead of world_size-sized batches.
+    Mega-batched Muon update: processes the supplied same-shape parameter slice
+    in one communication round.
     """
     N = len(X)
     assert N == len(G) == len(M)

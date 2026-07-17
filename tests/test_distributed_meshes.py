@@ -122,6 +122,38 @@ def run_scenario_ep_matrix_shard(mesh_2d) -> None:
     _assert_changed(param, before, "ep-matrix-shard 3D [Shard(0)_ep, Shard(1)_efsdp]")
 
 
+def run_scenario_capped_megabatches(mesh_2d) -> None:
+    """Force cap boundaries/remainders through batch- and matrix-sharded paths."""
+    from dion import Muon
+
+    scenarios = [
+        (
+            "capped-ep-batch-shard",
+            (8, 32, 64),
+            (Shard(0), Shard(0)),
+        ),
+        (
+            "capped-ep-matrix-shard",
+            (2, 64, 128),
+            (Shard(0), Shard(1)),
+        ),
+    ]
+    for scenario_idx, (name, shape, placements) in enumerate(scenarios):
+        params = [
+            _make_param(shape, mesh_2d, placements, seed=30 + scenario_idx * 10 + i)
+            for i in range(5)
+        ]
+        befores = [_snapshot(p) for p in params]
+        opt = Muon(params, lr=0.01, max_megabatch_params=2)
+        for i, param in enumerate(params):
+            _set_grad(param, seed=400 + scenario_idx * 10 + i)
+        opt.step()
+
+        assert len(opt.state) == len(params)
+        for i, (param, before) in enumerate(zip(params, befores)):
+            _assert_changed(param, before, f"{name}/param-{i}")
+
+
 def run_scenario_hsdp(mesh_2d) -> None:
     """HSDP: Replicate on ep axis, Shard on efsdp."""
     from dion import Muon
@@ -191,6 +223,7 @@ def main() -> int:
         ("fsdp-only", run_scenario_fsdp_only),
         ("ep-batch-shard", run_scenario_ep_batch_shard),
         ("ep-matrix-shard", run_scenario_ep_matrix_shard),
+        ("capped-megabatches", run_scenario_capped_megabatches),
         ("hsdp", run_scenario_hsdp),
         ("mixed-in-one-muon", run_scenario_mixed),
         ("mixed-dion2-normuon", run_scenario_mixed_optimizers),
