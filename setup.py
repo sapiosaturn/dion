@@ -67,6 +67,7 @@ setup(
     install_requires=install_requires,
     extras_require={
         "dev": install_dev_requires,  # Can be installed with `pip install dion[dev]`
+        "gns": ["gram-newton-schulz==0.1.2"],
         "train": install_train_requires,
         "triton": install_requires + ["triton"],
     },
