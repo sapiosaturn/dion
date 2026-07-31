@@ -541,3 +541,345 @@ class TestTiming:
         t1 = time.perf_counter()
         # Should register nonzero time
         assert t1 > t0
+
+
+# ---------------------------------------------------------------------------
+# MixedOrthogonal (per-group muon/normuon algorithm dispatch)
+# ---------------------------------------------------------------------------
+
+
+class TestMixedOrthogonalValidation:
+    """Constructor and param-group normalization (CPU-testable, no step())."""
+
+    def test_default_algorithm_applied_to_bare_groups(self):
+        from dion import MixedOrthogonal
+
+        params = _make_params([(32, 64)])
+        opt = MixedOrthogonal([{"params": params}], lr=0.01)
+        group = opt.param_groups[0]
+        assert group["algorithm"] == "muon"
+        # Per-algorithm defaults are filled in for muon groups.
+        assert group["adjust_lr"] == "keller_muon"
+        assert group["nesterov"] is False
+
+    def test_normuon_group_defaults(self):
+        from dion import MixedOrthogonal
+
+        params = _make_params([(32, 64)])
+        opt = MixedOrthogonal(
+            [{"params": params, "algorithm": "normuon"}], lr=0.01
+        )
+        group = opt.param_groups[0]
+        assert group["algorithm"] == "normuon"
+        assert group["adjust_lr"] == "spectral_norm"
+        assert group["nesterov"] is False
+        assert group["muon_beta2"] == 0.95
+
+    def test_explicit_group_overrides_preserved(self):
+        from dion import MixedOrthogonal
+
+        params = _make_params([(32, 64)])
+        opt = MixedOrthogonal(
+            [
+                {
+                    "params": params,
+                    "algorithm": "normuon",
+                    "adjust_lr": "rms_norm",
+                    "nesterov": True,
+                    "muon_beta2": 0.9,
+                }
+            ],
+            lr=0.01,
+        )
+        group = opt.param_groups[0]
+        assert group["adjust_lr"] == "rms_norm"
+        assert group["nesterov"] is True
+        assert group["muon_beta2"] == 0.9
+
+    def test_adamw_group_gets_no_ortho_defaults(self):
+        from dion import MixedOrthogonal
+
+        params = _make_params([(64,)])
+        opt = MixedOrthogonal(
+            [{"params": params, "algorithm": "adamw"}], lr=0.01
+        )
+        group = opt.param_groups[0]
+        assert group["algorithm"] == "adamw"
+        assert "adjust_lr" not in group
+        assert "nesterov" not in group
+        assert "muon_beta2" not in group
+
+    def test_unknown_algorithm_rejected(self):
+        from dion import MixedOrthogonal
+
+        params = _make_params([(32, 64)])
+        with pytest.raises(ValueError, match="Unknown algorithm"):
+            MixedOrthogonal([{"params": params, "algorithm": "aurora"}], lr=0.01)
+        with pytest.raises(ValueError, match="Unknown default_algorithm"):
+            MixedOrthogonal([{"params": params}], lr=0.01, default_algorithm="aurora")
+
+    def test_invalid_adjust_lr_rejected_per_algorithm(self):
+        from dion import MixedOrthogonal
+
+        params = _make_params([(32, 64)])
+        with pytest.raises(ValueError, match="Invalid adjust_lr"):
+            MixedOrthogonal(
+                [
+                    {
+                        "params": params,
+                        "algorithm": "normuon",
+                        "adjust_lr": "keller_muon",
+                    }
+                ],
+                lr=0.01,
+            )
+
+    def test_per_group_betas_normalized(self):
+        from dion import MixedOrthogonal
+
+        params = _make_params([(32, 64)])
+        opt = MixedOrthogonal(
+            [{"params": params, "betas": (0.8, 0.88)}], lr=0.01
+        )
+        group = opt.param_groups[0]
+        assert group["beta1"] == 0.8
+        assert group["beta2"] == 0.88
+
+    def test_state_dict_round_trip_preserves_groups(self):
+        from dion import MixedOrthogonal
+
+        p1 = _make_params([(32, 64)])
+        p2 = _make_params([(32, 64)])
+        opt = MixedOrthogonal(
+            [
+                {"params": p1, "algorithm": "muon", "adjust_lr": "rms_norm"},
+                {"params": p2, "algorithm": "normuon", "muon_beta2": 0.9},
+            ],
+            lr=0.01,
+        )
+        saved = opt.state_dict()
+
+        q1 = _make_params([(32, 64)])
+        q2 = _make_params([(32, 64)])
+        reloaded = MixedOrthogonal(
+            [
+                {"params": q1, "algorithm": "muon"},
+                {"params": q2, "algorithm": "normuon"},
+            ],
+            lr=0.01,
+        )
+        reloaded.load_state_dict(saved)
+        assert reloaded.state_dict()["param_groups"] == saved["param_groups"]
+        assert reloaded.param_groups[0]["adjust_lr"] == "rms_norm"
+        assert reloaded.param_groups[1]["muon_beta2"] == 0.9
+
+    def test_muon_only_group_topology_matches_muon(self):
+        """A muon-only MixedOrthogonal must build the same group dict as Muon."""
+        from dion import MixedOrthogonal, Muon
+
+        kwargs = dict(lr=0.01, weight_decay=0.1, cautious_wd=True)
+        muon = Muon(
+            _make_params([(32, 64)]),
+            nesterov=True,
+            adjust_lr="rms_norm",
+            **kwargs,
+        )
+        mixed = MixedOrthogonal(
+            [{"params": _make_params([(32, 64)]), "nesterov": True, "adjust_lr": "rms_norm"}],
+            **kwargs,
+        )
+        muon_group = {k: v for k, v in muon.param_groups[0].items() if k != "params"}
+        mixed_group = {k: v for k, v in mixed.param_groups[0].items() if k != "params"}
+        assert mixed_group == muon_group
+
+    def test_normuon_only_group_topology_matches_normuon(self):
+        """A normuon-only MixedOrthogonal must build the same group dict as NorMuon."""
+        from dion import MixedOrthogonal, NorMuon
+
+        kwargs = dict(lr=0.01, weight_decay=0.1)
+        normuon = NorMuon(
+            _make_params([(32, 64)]),
+            nesterov=True,
+            adjust_lr="rms_norm",
+            muon_beta2=0.9,
+            **kwargs,
+        )
+        mixed = MixedOrthogonal(
+            [
+                {
+                    "params": _make_params([(32, 64)]),
+                    "algorithm": "normuon",
+                    "nesterov": True,
+                    "adjust_lr": "rms_norm",
+                    "muon_beta2": 0.9,
+                }
+            ],
+            **kwargs,
+        )
+        normuon_group = {
+            k: v for k, v in normuon.param_groups[0].items() if k != "params"
+        }
+        mixed_group = {k: v for k, v in mixed.param_groups[0].items() if k != "params"}
+        assert mixed_group == normuon_group
+
+
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA required")
+class TestMixedOrthogonalParity:
+    """Step-level parity: mixed groups must reproduce single-algorithm optimizers."""
+
+    def _clone_params(self, values):
+        return [torch.nn.Parameter(v.clone()) for v in values]
+
+    def _seed_grads(self, params, step):
+        torch.manual_seed(100 + step)
+        return [torch.randn_like(p) for p in params]
+
+    def test_muon_only_parity(self):
+        from dion import MixedOrthogonal, Muon
+
+        torch.manual_seed(42)
+        initial = [torch.randn(64, 128, device=DEVICE) for _ in range(3)]
+        kwargs = dict(lr=0.01, weight_decay=0.1, nesterov=True, adjust_lr="rms_norm")
+
+        muon_params = self._clone_params(initial)
+        muon = Muon(muon_params, **kwargs)
+
+        mixed_params = self._clone_params(initial)
+        mixed = MixedOrthogonal([{"params": mixed_params, **kwargs}])
+
+        for step in range(3):
+            grads = self._seed_grads(initial, step)
+            for p, g in zip(muon_params, grads):
+                p.grad = g.clone()
+            for p, g in zip(mixed_params, grads):
+                p.grad = g.clone()
+            muon.step()
+            mixed.step()
+
+        for mp, xp in zip(muon_params, mixed_params):
+            torch.testing.assert_close(mp, xp, rtol=0, atol=0)
+            torch.testing.assert_close(
+                muon.state[mp]["momentum"],
+                mixed.state[xp]["momentum"],
+                rtol=0,
+                atol=0,
+            )
+        assert all(
+            mixed.state[p]["algorithm"] == "muon" for p in mixed_params
+        )
+
+    def test_normuon_only_parity(self):
+        from dion import MixedOrthogonal, NorMuon
+
+        torch.manual_seed(42)
+        initial = [torch.randn(64, 128, device=DEVICE) for _ in range(3)]
+        kwargs = dict(
+            lr=0.01,
+            weight_decay=0.1,
+            nesterov=True,
+            adjust_lr="rms_norm",
+            muon_beta2=0.9,
+        )
+
+        normuon_params = self._clone_params(initial)
+        normuon = NorMuon(normuon_params, **kwargs)
+
+        mixed_params = self._clone_params(initial)
+        mixed = MixedOrthogonal(
+            [{"params": mixed_params, "algorithm": "normuon", **kwargs}]
+        )
+
+        for step in range(3):
+            grads = self._seed_grads(initial, step)
+            for p, g in zip(normuon_params, grads):
+                p.grad = g.clone()
+            for p, g in zip(mixed_params, grads):
+                p.grad = g.clone()
+            normuon.step()
+            mixed.step()
+
+        for np_, xp in zip(normuon_params, mixed_params):
+            torch.testing.assert_close(np_, xp, rtol=0, atol=0)
+            torch.testing.assert_close(
+                normuon.state[np_]["variance_neuron"],
+                mixed.state[xp]["variance_neuron"],
+                rtol=0,
+                atol=0,
+            )
+        assert all(
+            mixed.state[p]["algorithm"] == "normuon" for p in mixed_params
+        )
+
+    def test_split_run_parity(self):
+        """Mixed muon+normuon groups == separate Muon and NorMuon optimizers."""
+        from dion import MixedOrthogonal, Muon, NorMuon
+
+        torch.manual_seed(42)
+        initial_a = [torch.randn(64, 128, device=DEVICE) for _ in range(2)]
+        initial_b = [torch.randn(128, 64, device=DEVICE) for _ in range(2)]
+        muon_kwargs = dict(
+            lr=0.01, weight_decay=0.1, nesterov=True, adjust_lr="rms_norm"
+        )
+        normuon_kwargs = dict(
+            lr=0.01,
+            weight_decay=0.1,
+            nesterov=True,
+            adjust_lr="rms_norm",
+            muon_beta2=0.9,
+        )
+
+        sep_a = self._clone_params(initial_a)
+        sep_b = self._clone_params(initial_b)
+        muon = Muon(sep_a, **muon_kwargs)
+        normuon = NorMuon(sep_b, **normuon_kwargs)
+
+        mix_a = self._clone_params(initial_a)
+        mix_b = self._clone_params(initial_b)
+        mixed = MixedOrthogonal(
+            [
+                {"params": mix_a, "algorithm": "muon", **muon_kwargs},
+                {"params": mix_b, "algorithm": "normuon", **normuon_kwargs},
+            ]
+        )
+
+        for step in range(3):
+            grads_a = self._seed_grads(initial_a, step)
+            grads_b = self._seed_grads(initial_b, 1000 + step)
+            for p, g in zip(sep_a, grads_a):
+                p.grad = g.clone()
+            for p, g in zip(sep_b, grads_b):
+                p.grad = g.clone()
+            for p, g in zip(mix_a, grads_a):
+                p.grad = g.clone()
+            for p, g in zip(mix_b, grads_b):
+                p.grad = g.clone()
+            muon.step()
+            normuon.step()
+            mixed.step()
+
+        for sp, xp in zip(sep_a, mix_a):
+            torch.testing.assert_close(sp, xp, rtol=0, atol=0)
+        for sp, xp in zip(sep_b, mix_b):
+            torch.testing.assert_close(sp, xp, rtol=0, atol=0)
+        # NorMuon state only exists on the normuon side.
+        assert all("variance_neuron" not in mixed.state[p] for p in mix_a)
+        assert all("variance_neuron" in mixed.state[p] for p in mix_b)
+
+    def test_mixed_with_adamw_scalars(self):
+        from dion import MixedOrthogonal
+
+        torch.manual_seed(42)
+        weights = [torch.nn.Parameter(torch.randn(64, 128, device=DEVICE))]
+        biases = [torch.nn.Parameter(torch.randn(64, device=DEVICE))]
+        opt = MixedOrthogonal(
+            [
+                {"params": weights, "algorithm": "muon"},
+                {"params": biases, "algorithm": "adamw"},
+            ],
+            lr=0.01,
+        )
+        for _ in range(3):
+            for p in weights + biases:
+                p.grad = torch.randn_like(p)
+            opt.step()
+        assert "variance" in opt.state[biases[0]]

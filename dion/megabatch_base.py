@@ -125,6 +125,39 @@ class DistributedOrthoBase(Optimizer):
         else:
             self._newton_schulz_func = zeropower_via_newtonschulz5
 
+    @staticmethod
+    def _normalize_betas_param_group(param_group: dict):
+        """Accept PyTorch-style per-group betas."""
+        if "betas" not in param_group:
+            return
+        betas = param_group["betas"]
+        if len(betas) != 2 or betas[0] < 0.0 or betas[1] < 0.0:
+            raise ValueError(f"Invalid betas: {betas}")
+        # Treat ``betas`` as the canonical PyTorch-style input when both forms
+        # exist, so load/add paths cannot keep stale split beta fields.
+        param_group["beta1"] = betas[0]
+        param_group["beta2"] = betas[1]
+
+    def add_param_group(self, param_group: dict):
+        if not isinstance(param_group, dict):
+            raise TypeError(f"param_group must be a dict, but got {type(param_group)}")
+        self._normalize_betas_param_group(param_group)
+        super().add_param_group(param_group)
+
+    def load_state_dict(self, state_dict):
+        if "param_groups" not in state_dict:
+            raise ValueError("loaded state_dict must contain a 'param_groups' key")
+        normalized = dict(state_dict)
+        normalized["param_groups"] = [
+            dict(group) for group in state_dict["param_groups"]
+        ]
+        for group in normalized["param_groups"]:
+            self._normalize_betas_param_group(group)
+        result = super().load_state_dict(normalized)
+        for group in self.param_groups:
+            self._normalize_betas_param_group(group)
+        return result
+
     @torch.no_grad()
     def step(self, closure=None):
         """Perform a single optimization step."""
