@@ -157,18 +157,19 @@ class MixedOrthogonal(DistributedOrthoBase):
 
     def _get_or_initialize_state(self, param: Tensor, algo: str) -> dict:
         state = self.state[param]
-        state_algo = state.get("algorithm")
-        if state_algo is not None and state_algo != algo:
-            raise ValueError(
-                f"MixedOrthogonal state uses {state_algo!r}, but group uses {algo!r}"
-            )
+        # NOTE: no per-param "algorithm" key is stored in state. A string
+        # per-param value breaks torchtitan's flattened optimizer state_dict
+        # (get_optimizer_state_dict only supports tensor/int/float/dict) and is
+        # corrupted by Optimizer.load_state_dict's _cast. Cross-algorithm
+        # resume mismatches are instead caught by the buffer-presence checks
+        # below (AdamW states carry "variance", NorMuon states carry
+        # "variance_neuron"); the group-level group["algorithm"] strings in
+        # param_groups are unaffected by either checkpoint path.
         if "variance" in state and algo != "adamw":
             raise ValueError("AdamW variance buffer found in non-AdamW state")
         if "variance_neuron" in state and algo != "normuon":
             raise ValueError("NorMuon variance buffer found in non-NorMuon state")
 
-        if "algorithm" not in state:
-            state["algorithm"] = algo
         if "momentum" not in state:
             state["momentum"] = torch.zeros_like(param)
         if algo == "adamw" and "variance" not in state:

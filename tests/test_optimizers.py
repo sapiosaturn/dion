@@ -673,6 +673,84 @@ class TestMixedOrthogonalValidation:
         assert reloaded.param_groups[0]["adjust_lr"] == "rms_norm"
         assert reloaded.param_groups[1]["muon_beta2"] == 0.9
 
+    def test_state_dict_round_trip_step_parity(self):
+        """A reloaded optimizer must step bitwise-identically to an uninterrupted one.
+
+        Regression guard for checkpoint resume: per-param string state
+        (state["algorithm"]) was corrupted by Optimizer.load_state_dict's
+        _cast (str is Iterable) and broke torchtitan's flattened optimizer
+        state_dict; the old round-trip test never stepped after load, so the
+        corruption went unnoticed.
+        """
+        import copy
+
+        from dion import MixedOrthogonal
+
+        def build(params_a, params_b):
+            return MixedOrthogonal(
+                [
+                    {
+                        "params": params_a,
+                        "algorithm": "muon",
+                        "adjust_lr": "rms_norm",
+                        "nesterov": True,
+                    },
+                    {
+                        "params": params_b,
+                        "algorithm": "normuon",
+                        "adjust_lr": "rms_norm",
+                        "nesterov": True,
+                        "muon_beta2": 0.9,
+                    },
+                ],
+                lr=0.01,
+            )
+
+        def seed_grads(params, step):
+            torch.manual_seed(100 + step)
+            for p in params:
+                p.grad = torch.randn_like(p)
+
+        torch.manual_seed(42)
+        init_a = [torch.randn(32, 64), torch.randn(64, 32)]
+        init_b = [torch.randn(32, 64), torch.randn(4, 32, 16)]  # incl. 3D expert-like
+
+        ref_a = [torch.nn.Parameter(v.clone()) for v in init_a]
+        ref_b = [torch.nn.Parameter(v.clone()) for v in init_b]
+        ref = build(ref_a, ref_b)
+
+        # Two uninterrupted steps, then "checkpoint" (deep-copied state_dict,
+        # simulating a serialize/deserialize round trip).
+        for step in range(2):
+            seed_grads(ref_a + ref_b, step)
+            ref.step()
+        saved = copy.deepcopy(ref.state_dict())
+
+        # Fresh optimizer resumes: params restored from the model checkpoint,
+        # optimizer state from the optimizer state_dict.
+        res_a = [torch.nn.Parameter(p.detach().clone()) for p in ref_a]
+        res_b = [torch.nn.Parameter(p.detach().clone()) for p in ref_b]
+        resumed = build(res_a, res_b)
+        resumed.load_state_dict(saved)
+
+        # Both continue; params and optimizer state must stay bitwise identical.
+        for step in range(2, 5):
+            seed_grads(ref_a + ref_b, step)
+            seed_grads(res_a + res_b, step)
+            ref.step()
+            resumed.step()
+
+        for rp, sp in zip(ref_a + ref_b, res_a + res_b):
+            torch.testing.assert_close(rp, sp, rtol=0, atol=0)
+            r_state, s_state = ref.state[rp], resumed.state[sp]
+            assert r_state.keys() == s_state.keys()
+            # No per-param string state may come back.
+            assert "algorithm" not in r_state
+            for key in r_state:
+                torch.testing.assert_close(
+                    r_state[key], s_state[key], rtol=0, atol=0
+                )
+
     def test_muon_only_group_topology_matches_muon(self):
         """A muon-only MixedOrthogonal must build the same group dict as Muon."""
         from dion import MixedOrthogonal, Muon
@@ -764,9 +842,8 @@ class TestMixedOrthogonalParity:
                 rtol=0,
                 atol=0,
             )
-        assert all(
-            mixed.state[p]["algorithm"] == "muon" for p in mixed_params
-        )
+        # No per-param string state: it breaks flattened checkpointing.
+        assert all("algorithm" not in mixed.state[p] for p in mixed_params)
 
     def test_normuon_only_parity(self):
         from dion import MixedOrthogonal, NorMuon
@@ -806,9 +883,8 @@ class TestMixedOrthogonalParity:
                 rtol=0,
                 atol=0,
             )
-        assert all(
-            mixed.state[p]["algorithm"] == "normuon" for p in mixed_params
-        )
+        # No per-param string state: it breaks flattened checkpointing.
+        assert all("algorithm" not in mixed.state[p] for p in mixed_params)
 
     def test_split_run_parity(self):
         """Mixed muon+normuon groups == separate Muon and NorMuon optimizers."""
