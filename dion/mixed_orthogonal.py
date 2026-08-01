@@ -6,6 +6,7 @@ from torch.distributed.tensor import DTensor
 from torch.optim.optimizer import ParamsT
 from typing import Callable, Generator, List, Optional, Tuple
 
+from .aurora import aurora_update_megabatch_async
 from .megabatch_base import DistributedOrthoBase, ShardInfo
 from .muon import muon_update_megabatch_async
 from .normuon import normuon_update_megabatch_async
@@ -13,24 +14,29 @@ from .opt_utils import AsyncRuntime, AsyncTask
 
 
 class MixedOrthogonal(DistributedOrthoBase):
-    """Optimizer that mixes Muon, NorMuon, AdamW, and Lion groups.
+    """Optimizer that mixes Muon, NorMuon, Aurora, AdamW, and Lion groups.
 
-    Ported from the ``mixedortho`` branch with Aurora support stripped; the
-    per-group ``algorithm`` dispatch (muon / normuon / adamw / lion) is
-    unchanged.
+    Ported from the ``mixedortho`` branch; the per-group ``algorithm``
+    dispatch (muon / normuon / aurora / adamw / lion) is unchanged. Aurora
+    support was re-added on this branch (it was temporarily stripped while
+    the port stabilized).
     """
 
-    _ORTHO_ALGORITHMS = frozenset(("muon", "normuon"))
+    _ORTHO_ALGORITHMS = frozenset(("muon", "normuon", "aurora"))
     _SUPPORTED_ALGORITHMS = _ORTHO_ALGORITHMS | {"adamw", "lion"}
     _ALGORITHM_DEFAULTS = {
         "muon": dict(adjust_lr="keller_muon", nesterov=False),
         "normuon": dict(adjust_lr="spectral_norm", nesterov=False, muon_beta2=0.95),
+        "aurora": dict(
+            adjust_lr="keller_muon", nesterov=True, pp_iterations=2, pp_beta=0.5
+        ),
         "adamw": dict(),
         "lion": dict(),
     }
     _VALID_ADJUST_LR = {
         "muon": ("spectral_norm", "rms_norm", "keller_muon", None),
         "normuon": ("spectral_norm", "rms_norm", None),
+        "aurora": ("spectral_norm", "rms_norm", "keller_muon", None),
     }
 
     def __init__(
@@ -108,6 +114,10 @@ class MixedOrthogonal(DistributedOrthoBase):
                 )
         if algo == "normuon" and group["muon_beta2"] < 0.0:
             raise ValueError(f"Invalid muon_beta2: {group['muon_beta2']}")
+        if algo == "aurora" and group["pp_iterations"] < 1:
+            raise ValueError(f"pp_iterations must be >= 1, got {group['pp_iterations']}")
+        if algo == "aurora" and group["pp_beta"] <= 0.0:
+            raise ValueError(f"pp_beta must be positive, got {group['pp_beta']}")
 
     def add_param_group(self, param_group: dict):
         if not isinstance(param_group, dict):
@@ -182,7 +192,7 @@ class MixedOrthogonal(DistributedOrthoBase):
         info = super()._get_shard_info(param, group)
         algo = group["algorithm"]
         if (
-            algo == "normuon"
+            algo in ("normuon", "aurora")
             and info.is_matrix_sharded
             and info.sharded_tensor_dim == param.ndim - 1
         ):
@@ -223,8 +233,13 @@ class MixedOrthogonal(DistributedOrthoBase):
                 update = normuon_update_megabatch_async
                 common_args["epsilon"] = torch.tensor(group["epsilon"])
                 common_args["muon_beta2"] = torch.tensor(group["muon_beta2"])
-            else:  # pragma: no cover - guarded by the assert above
-                raise AssertionError(f"Unhandled ortho algorithm: {algo}")
+            else:
+                update = aurora_update_megabatch_async
+                common_args.update(
+                    epsilon=group["epsilon"],
+                    pp_iterations=group["pp_iterations"],
+                    pp_beta=group["pp_beta"],
+                )
 
             shape_groups: dict[tuple, list] = defaultdict(list)
             for p in group_params:

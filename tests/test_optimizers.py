@@ -614,9 +614,61 @@ class TestMixedOrthogonalValidation:
 
         params = _make_params([(32, 64)])
         with pytest.raises(ValueError, match="Unknown algorithm"):
-            MixedOrthogonal([{"params": params, "algorithm": "aurora"}], lr=0.01)
+            MixedOrthogonal([{"params": params, "algorithm": "shampoo"}], lr=0.01)
         with pytest.raises(ValueError, match="Unknown default_algorithm"):
-            MixedOrthogonal([{"params": params}], lr=0.01, default_algorithm="aurora")
+            MixedOrthogonal([{"params": params}], lr=0.01, default_algorithm="shampoo")
+
+    def test_aurora_group_defaults(self):
+        from dion import MixedOrthogonal
+
+        params = _make_params([(32, 64)])
+        opt = MixedOrthogonal(
+            [{"params": params, "algorithm": "aurora"}], lr=0.01
+        )
+        group = opt.param_groups[0]
+        assert group["algorithm"] == "aurora"
+        assert group["adjust_lr"] == "keller_muon"
+        assert group["nesterov"] is True
+        assert group["pp_iterations"] == 2
+        assert group["pp_beta"] == 0.5
+
+    def test_aurora_explicit_group_overrides_preserved(self):
+        from dion import MixedOrthogonal
+
+        params = _make_params([(32, 64)])
+        opt = MixedOrthogonal(
+            [
+                {
+                    "params": params,
+                    "algorithm": "aurora",
+                    "adjust_lr": "rms_norm",
+                    "nesterov": True,
+                    "pp_iterations": 3,
+                    "pp_beta": 0.7,
+                }
+            ],
+            lr=0.01,
+        )
+        group = opt.param_groups[0]
+        assert group["adjust_lr"] == "rms_norm"
+        assert group["nesterov"] is True
+        assert group["pp_iterations"] == 3
+        assert group["pp_beta"] == 0.7
+
+    def test_aurora_pp_validation(self):
+        from dion import MixedOrthogonal
+
+        params = _make_params([(32, 64)])
+        with pytest.raises(ValueError, match="pp_iterations must be >= 1"):
+            MixedOrthogonal(
+                [{"params": params, "algorithm": "aurora", "pp_iterations": 0}],
+                lr=0.01,
+            )
+        with pytest.raises(ValueError, match="pp_beta must be positive"):
+            MixedOrthogonal(
+                [{"params": params, "algorithm": "aurora", "pp_beta": 0.0}],
+                lr=0.01,
+            )
 
     def test_invalid_adjust_lr_rejected_per_algorithm(self):
         from dion import MixedOrthogonal
