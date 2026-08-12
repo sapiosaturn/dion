@@ -125,6 +125,38 @@ class DistributedOrthoBase(Optimizer):
         else:
             self._newton_schulz_func = zeropower_via_newtonschulz5
 
+        # Eagerly materialize optimizer state for every parameter, including
+        # those that may never receive a gradient (frozen matrices, or MoE
+        # experts that get no tokens on a given rank/step). State is otherwise
+        # created lazily only for params with a gradient, so the set of keys in
+        # state_dict() can differ across ranks (rank-asymmetric gradients) or
+        # between save and resume. Distributed checkpointing (DCP) gathers
+        # optimizer state collectively and assumes a rank-symmetric key set, so
+        # the lazy path can mismatch or hang. Pre-populating keeps state_dict()
+        # complete and identical across ranks. The per-step path reuses the same
+        # (now non-empty) state, so this changes nothing numerically.
+        # Ported from InternLM/xtuner v1/optim/muon.py (the equivalent __init__
+        # loop), generalized here to the whole DistributedOrthoBase family via
+        # the (possibly overridden) _get_or_initialize_state.
+        self._state_prepopulated = False
+        for group in self.param_groups:
+            self._prepopulate_group_state(group)
+        self._state_prepopulated = True
+
+    def _prepopulate_group_state(self, group: dict) -> None:
+        algo = group["algorithm"]
+        for p in group["params"]:
+            self._get_or_initialize_state(p, algo)
+
+    def add_param_group(self, param_group: dict) -> None:
+        super().add_param_group(param_group)
+        # Keep the pre-population invariant for groups added after construction
+        # so state_dict() stays complete and rank-symmetric. The guard skips the
+        # add_param_group calls that Optimizer.__init__ makes before this class
+        # finishes setup; the __init__ loop above pre-populates those groups.
+        if getattr(self, "_state_prepopulated", False):
+            self._prepopulate_group_state(self.param_groups[-1])
+
     @torch.no_grad()
     def step(self, closure=None):
         """Perform a single optimization step."""
@@ -290,6 +322,7 @@ def megabatch_orthogonalize_async(
     newton_schulz_func: Callable,
     flatten: bool,
     epsilon: Tensor,
+    global_comm_dim_size: Optional[int],
 ) -> Generator[None, None, List[Tensor]]:
     """
     Shared megabatch communication + Newton-Schulz orthogonalization.
@@ -310,6 +343,12 @@ def megabatch_orthogonalize_async(
         newton_schulz_func: Newton-Schulz orthogonalization function.
         flatten: Whether to flatten 3D+ tensors to 2D.
         epsilon: Small value for numerical stability.
+        global_comm_dim_size: Required (non-None) when ``comm_dim is not
+            None``; pass ``None`` otherwise. The unsharded (global) size
+            along ``comm_dim``, taken from the DTensor's global shape
+            (``param.shape[comm_dim]``). Used to compute
+            ``padded_local_size = ceil(global / world_size)`` so the
+            alltoall sees uniform per-pair sizes across ranks.
     """
     N = len(U)
 
@@ -324,6 +363,48 @@ def megabatch_orthogonalize_async(
 
     if comm_dim is not None and process_group is not None:
         # --- Mega-batched sharded FSDP2 path ---
+
+        # Pad each rank's local shard along comm_dim to a rank-consistent
+        # ``padded_local_size = ceil(global / world_size)`` so dist.all_to_all
+        # sees uniform per-pair sizes. FSDP2 contiguous chunking otherwise
+        # leaves some ranks with empty (numel=0) shards when the sharded
+        # global dim is smaller than world_size or doesn't divide evenly to
+        # fill all ranks (e.g. shape (18, D) over world_size=8: ranks 6 and 7
+        # hold (0, D) shards). Without padding the alltoall has mismatched
+        # per-pair sizes and hangs. The padding is transport-only: after the
+        # first all-to-all, it is removed before Newton-Schulz and restored
+        # before the return all-to-all. This avoids feeding synthetic rows to
+        # finite-precision orthogonalization kernels.
+        #
+        # NOTE: this assumes FSDP2-style contiguous chunking, where every rank
+        # holds at most ceil(global / world_size) elements along comm_dim. If
+        # FSDP2 ever switches to a non-contiguous strategy (e.g. block-cyclic),
+        # this derivation would be wrong; the size check below catches that.
+        if global_comm_dim_size is None:
+            raise ValueError(
+                "global_comm_dim_size must be passed when comm_dim is not "
+                "None; callers should pass the unsharded DTensor's global "
+                "size along comm_dim."
+            )
+        padded_local_size = (global_comm_dim_size + world_size - 1) // world_size
+        original_local_size = U_work[0].size(comm_dim)
+        if padded_local_size < original_local_size:
+            raise RuntimeError(
+                f"padded_local_size ({padded_local_size}) < this rank's "
+                f"local size ({original_local_size}); FSDP2 contiguous-"
+                f"chunking assumption violated (global_comm_dim_size="
+                f"{global_comm_dim_size}, world_size={world_size})."
+            )
+
+        if padded_local_size != original_local_size:
+            # F.pad's pad-spec is built from the LAST dim backwards. comm_dim
+            # is negative; pad only the END of comm_dim.
+            pad_spec = [0, 0] * (-comm_dim - 1) + [
+                0,
+                padded_local_size - original_local_size,
+            ]
+            U_work = [torch.nn.functional.pad(u, pad_spec) for u in U_work]
+
         input_chunks = [
             torch.stack(U_work[r * per_rank : (r + 1) * per_rank])
             for r in range(world_size)
@@ -336,14 +417,31 @@ def megabatch_orthogonalize_async(
         yield
         work.wait()
 
-        # comm_dim is negative, so it correctly indexes the stacked tensor
+        # comm_dim is negative, so it correctly indexes the stacked tensor.
+        # Remove synthetic transport rows before orthogonalization. In exact
+        # arithmetic zero padding is inert, but Polar Express runs in BF16 and
+        # a different GEMM shape can change reduction order/kernel selection.
+        # Cropping here keeps the optimizer computation topology-stable while
+        # retaining uniform all-to-all payloads for uneven and empty shards.
         full_matrices = torch.cat(output_chunks, dim=comm_dim)
+        transport_size = padded_local_size * world_size
+        if transport_size != global_comm_dim_size:
+            full_matrices = full_matrices.narrow(
+                comm_dim, 0, global_comm_dim_size
+            ).contiguous()
         full_matrices = muon_update_newton_schulz(
             full_matrices,
             newton_schulz_func=newton_schulz_func,
             flatten=flatten,
             epsilon=epsilon,
         )
+
+        if transport_size != global_comm_dim_size:
+            pad_spec = [0, 0] * (-comm_dim - 1) + [
+                0,
+                transport_size - global_comm_dim_size,
+            ]
+            full_matrices = torch.nn.functional.pad(full_matrices, pad_spec)
 
         split_chunks = [
             s.contiguous()
@@ -357,7 +455,13 @@ def megabatch_orthogonalize_async(
         yield
         work.wait()
 
-        result = [recv_chunks[r][i] for r in range(world_size) for i in range(per_rank)]
+        # Narrow each per-rank result back to the rank's original local size.
+        # On padding-only ranks original_local_size == 0 and the slice is empty.
+        result = [
+            recv_chunks[r][i].narrow(comm_dim, 0, original_local_size).contiguous()
+            for r in range(world_size)
+            for i in range(per_rank)
+        ]
         return result[:N]
 
     elif N > 1 and process_group is not None:
